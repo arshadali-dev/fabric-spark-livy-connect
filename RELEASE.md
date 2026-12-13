@@ -200,8 +200,16 @@ The [Git attributes](.gitattributes) require LF text, preserve Windows command-f
 endings, and disable text conversion for distribution binaries. Existing Windows
 working copies can retain CRLF package files: use a fresh checkout for release builds.
 The build backend and README plugin are pinned in [pyproject.toml](pyproject.toml).
-Qualify and rebuild the handoff when updating those pins; do not normalize a built
-wheel or weaken an exact-byte comparison to make a mismatch pass.
+The wheel build hook in [hatch_build.py](hatch_build.py), also included in the sdist,
+sets ZIP creator-OS metadata to `0`, matching the approved Windows-built handoff.
+Without this build step, Python defaults to `0` on Windows and `3` on Linux, so
+identical package contents produce different wheel checksums. The hook preserves
+entry contents, permissions, timestamps and ordering, using DEFLATE level 6 as in
+the pinned backend. This does not change wheel compatibility tags or runtime code.
+Regression tests require both creator-OS variants to reproduce the committed wheel
+byte-for-byte. Qualify and rebuild the handoff when updating the backend, plugin or
+hook; do not repair a candidate after validation or weaken an exact-byte comparison
+to make a mismatch pass.
 
 ```powershell
 python -m pip install .\dist\microsoft_fabric_livy-0.1.0.dev2-py3-none-any.whl

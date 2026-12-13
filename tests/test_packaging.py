@@ -77,7 +77,7 @@ def test_documented_install_versions_match_package(document: str) -> None:
 @pytest.mark.parametrize("relative", [
     "examples/high_concurrency.py", "examples/high_concurrency_extended.py",
     "tools/log_dashboard.py", "tools/log_dashboard.html",
-    "tests/test_live_hc.py", ".env.example", ".vscode/tasks.json",
+    "tests/test_live_hc.py", ".env.example", ".vscode/tasks.json", "hatch_build.py",
     "docs/installation.md", "docs/api-guide.md", "docs/advanced-usage.md", "docs/sessions.md",
     "docs/troubleshooting.md", "docs/development.md", "docs/examples.md",
 ])
@@ -93,6 +93,13 @@ def test_source_distribution_includes_runnable_examples_and_tool_assets(relative
         for entry in included
     )
     assert not {".env", "logs", ".venv", "oss", "presentations", "specs"} & set(included)
+
+
+def test_wheel_build_uses_canonical_archive_hook() -> None:
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    wheel = project["tool"]["hatch"]["build"]["targets"]["wheel"]
+    assert wheel["hooks"]["custom"] == {"path": "hatch_build.py"}
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="Git is required to test archive policy")

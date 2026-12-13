@@ -254,12 +254,12 @@ jobs:
           wheels=(ci-dist/fabric_spark_livy_connect-*.whl)
           test "${#wheels[@]}" -eq 1
           python -m pip install "${wheels[0]}[dev,sdk]"
-      - run: python -m ruff check src tests examples tools
+      - run: python -m ruff check src tests examples tools hatch_build.py
       - run: >-
           python -m mypy src/fabric/spark/livy/connect tools/log_dashboard.py
           examples/high_concurrency_extended.py examples/catalog_discovery.py
           examples/milestone1_analytics.py examples/milestone2_3_analytics.py
-          examples/stateless_ml.py
+          examples/stateless_ml.py hatch_build.py
 
   audit:
     name: Runtime dependency advisory audit (Python 3.13, Linux)

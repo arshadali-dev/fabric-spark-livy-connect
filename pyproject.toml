@@ -65,9 +65,12 @@ exclude = ["**/feature_parity_matrix.md"]
 core-metadata-version = "2.4"
 packages = ["src/fabric"]
 
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
 [tool.hatch.build.targets.sdist]
 core-metadata-version = "2.4"
-only-include = ["src", "tests", "examples", "tools", "docs", ".vscode/launch.json", ".vscode/tasks.json", "README.md", "LICENSE", "SECURITY.md", "SUPPORT.md", "CONTRIBUTING.md", "RELEASE.md", "pyproject.toml", ".env.example"]
+only-include = ["src", "tests", "examples", "tools", "docs", ".vscode/launch.json", ".vscode/tasks.json", "README.md", "LICENSE", "SECURITY.md", "SUPPORT.md", "CONTRIBUTING.md", "RELEASE.md", "pyproject.toml", "hatch_build.py", ".env.example"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
