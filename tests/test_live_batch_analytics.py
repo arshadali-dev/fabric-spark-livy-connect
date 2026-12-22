@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from dotenv import dotenv_values
@@ -192,6 +193,20 @@ def test_live_too_deep_plan_is_explained_and_the_session_stays_usable(
     with pytest.raises(PySparkException, match="nests more deeply"):
         frame.collect()
     assert live_spark.range(3).count() == 3
+
+
+def test_live_analysis_failures_raise_typed_exceptions(live_spark: FabricSparkSession) -> None:
+    from pyspark.errors import AnalysisException
+
+    with pytest.raises(AnalysisException) as missing_table:
+        live_spark.table(f"fabric_connect_missing_{uuid4().hex[:12]}").collect()
+    assert missing_table.value.getCondition() == "TABLE_OR_VIEW_NOT_FOUND"
+    assert missing_table.value.getSqlState() == "42P01"
+    with pytest.raises(AnalysisException) as missing_column:
+        live_spark.range(1).select(F.col(f"missing_{uuid4().hex[:8]}")).collect()
+    assert missing_column.value.getCondition().startswith("UNRESOLVED_COLUMN")
+    assert missing_column.value.getSqlState() == "42703"
+    assert live_spark.range(2).count() == 2
 
 
 def test_live_relational_analytics(live_spark: FabricSparkSession) -> None:

@@ -287,6 +287,61 @@ class _DecodeGuard(grpc.ServerInterceptor):
         )
 
 
+_SPARK_EXCEPTION_CLASSES = {
+    "AnalysisException": "org.apache.spark.sql.AnalysisException",
+    "ParseException": "org.apache.spark.sql.catalyst.parser.ParseException",
+    "QueryExecutionException": "org.apache.spark.sql.execution.QueryExecutionException",
+    "ArithmeticException": "java.lang.ArithmeticException",
+    "NumberFormatException": "java.lang.NumberFormatException",
+    "IllegalArgumentException": "java.lang.IllegalArgumentException",
+    "SparkRuntimeException": "org.apache.spark.SparkRuntimeException",
+    "PythonException": "org.apache.spark.api.python.PythonException",
+}
+# SQLSTATEs of the analysis conditions the connector relays (Spark error-conditions.json).
+_SQL_STATES = {
+    "TABLE_OR_VIEW_NOT_FOUND": "42P01",
+    "SCHEMA_NOT_FOUND": "42704",
+    "UNRESOLVED_COLUMN.WITH_SUGGESTION": "42703",
+    "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION": "42703",
+    "AMBIGUOUS_REFERENCE": "42704",
+    "UNRESOLVED_ROUTINE": "42883",
+}
+
+
+def _typed_status(error: FabricSparkError) -> grpc.Status | None:
+    """Let the client raise AnalysisException etc. from allowlisted identifiers only.
+
+    The message stays the connector's own text; no remote message, parameters, stack
+    trace or errorId is sent, so the client never calls FetchErrorDetails.
+    """
+    if not isinstance(error, FabricRemoteError) or isinstance(error, FabricStreamingQueryError):
+        return None
+    qualified = _SPARK_EXCEPTION_CLASSES.get(error.spark_exception or "")
+    if qualified is None:
+        return None
+    metadata = {"classes": json.dumps([qualified])}
+    if error.condition is not None:
+        metadata["errorClass"] = error.condition
+        metadata["messageParameters"] = "{}"
+        if error.condition in _SQL_STATES:
+            metadata["sqlState"] = _SQL_STATES[error.condition]
+    detail = any_pb2.Any()
+    detail.Pack(error_details_pb2.ErrorInfo(
+        reason=qualified, domain="org.apache.spark", metadata=metadata,
+    ))
+    code, message = _failure(error)
+    return rpc_status.to_status(status_pb2.Status(
+        code=code.value[0], message=message, details=[detail],
+    ))
+
+
+def _abort(context: grpc.ServicerContext, error: FabricSparkError) -> None:
+    status = _typed_status(error)
+    if status is not None:
+        context.abort_with_status(status)
+    context.abort(*_failure(error))
+
+
 def _failure(error: FabricSparkError) -> tuple[grpc.StatusCode, str]:
     if isinstance(error, FabricPythonError):
         return grpc.StatusCode.FAILED_PRECONDITION, str(error)
@@ -1120,6 +1175,7 @@ class _Service(rpc.SparkConnectServiceServicer):
                         current.status = _streaming_status(error)
                     except FabricSparkError as error:
                         current.error = _failure(error)
+                        current.status = _typed_status(error)
                     except Exception:
                         current.error = (
                             grpc.StatusCode.INTERNAL,
@@ -1177,7 +1233,7 @@ class _Service(rpc.SparkConnectServiceServicer):
         try:
             return self._analyze(request)
         except FabricSparkError as error:
-            context.abort(*_failure(error))
+            _abort(context, error)
             raise
         except Exception:
             context.abort(grpc.StatusCode.INTERNAL, "Local analysis failed.")
@@ -1417,7 +1473,7 @@ class _Service(rpc.SparkConnectServiceServicer):
                     pair.value = value
             return response
         except FabricSparkError as error:
-            context.abort(*_failure(error))
+            _abort(context, error)
             raise
         except Exception:
             context.abort(grpc.StatusCode.INTERNAL, "Local configuration request failed.")
@@ -1516,7 +1572,7 @@ class _Service(rpc.SparkConnectServiceServicer):
                 self.released = True
             self.backend.close()
         except FabricSparkError as error:
-            context.abort(*_failure(error))
+            _abort(context, error)
         except Exception:
             context.abort(grpc.StatusCode.INTERNAL, "Local session cleanup failed.")
         with self.lock:

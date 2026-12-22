@@ -10,7 +10,7 @@ from test_livy_hc import EXECUTION_PATH, HC_PATH, idle
 from test_livy_hc import hc as hc
 from test_livy_hc import ready as hc_ready
 
-from fabric.spark.livy.connect.errors import FabricLivyError
+from fabric.spark.livy.connect.errors import FabricLivyError, FabricRemoteError
 from fabric.spark.livy.connect.writes import CompiledWrite
 
 
@@ -209,10 +209,26 @@ def test_other_known_exception_classes_are_safe_but_not_recoverable(setup: Any, 
     ready(setup, Response({"state": "available", "output": {
         "status": "error", "ename": name, "evalue": SECRET, "traceback": [SECRET],
     }}))
-    with pytest.raises(FabricLivyError, match=name) as caught:
+    with pytest.raises(FabricRemoteError, match=name) as caught:
         show(setup)
     assert_redacted(caught.value)
+    # Only the allowlisted class name is kept for the typed client exception.
+    assert (caught.value.spark_exception, caught.value.condition) == (name, None)
     assert setup.client._failed
+
+
+@pytest.mark.parametrize("name", [
+    "QueryExecutionException", "pyspark.errors.exceptions.captured.AnalysisException",
+])
+def test_mlv_read_failure_keeps_the_short_class_and_condition(setup: Any, name: str) -> None:
+    ready(setup, Response({"state": "available", "output": {
+        "status": "error", "ename": name, "evalue": f"[MLV_NOT_FOUND] {SECRET}",
+    }}))
+    with pytest.raises(FabricRemoteError) as caught:
+        show(setup)
+    assert_redacted(caught.value)
+    assert caught.value.spark_exception == name.rsplit(".", 1)[-1]
+    assert caught.value.condition == "MLV_NOT_FOUND"
 
 
 def test_hc_recovery_checks_same_allocation_and_execution(hc: Any) -> None:

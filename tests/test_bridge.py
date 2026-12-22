@@ -10,7 +10,8 @@ from uuid import uuid4
 
 import grpc
 import pytest
-from pyspark.errors import PySparkException
+from pyspark.errors import AnalysisException, ArithmeticException, PySparkException
+from pyspark.errors.exceptions.connect import SparkConnectGrpcException
 from pyspark.sql.connect.client.core import DefaultChannelBuilder
 from pyspark.sql.connect.dataframe import DataFrame
 from pyspark.sql.connect.proto import base_pb2 as pb
@@ -21,7 +22,11 @@ from fabric.spark.livy.connect.adapter_logging import AdapterLog
 from fabric.spark.livy.connect.bridge import LocalBridge
 from fabric.spark.livy.connect.config import FabricConfig
 from fabric.spark.livy.connect.dataframe import DataFramePreview
-from fabric.spark.livy.connect.errors import FabricLivyError
+from fabric.spark.livy.connect.errors import (
+    FabricLivyError,
+    FabricRemoteAnalysisError,
+    FabricRemoteError,
+)
 
 QUERY = """
 SELECT ss_customer_sk, SUM(ss_sales_price) AS total_amount, COUNT(*) AS order_count
@@ -157,6 +162,70 @@ def _request(session_id: str, operation_id: str) -> pb.ExecutePlanRequest:
     request.plan.root.show_string.input.sql.query = "SELECT 1"
     request.plan.root.show_string.num_rows = 20
     return request
+
+
+@pytest.mark.parametrize(
+    ("error", "expected", "condition", "sql_state"),
+    [
+        (
+            FabricRemoteAnalysisError(
+                "TABLE_OR_VIEW_NOT_FOUND", "Check the table.", terminal=True,
+            ),
+            AnalysisException, "TABLE_OR_VIEW_NOT_FOUND", "42P01",
+        ),
+        (
+            FabricRemoteAnalysisError(
+                "UNRESOLVED_COLUMN.WITH_SUGGESTION", "Check columns.", terminal=True,
+            ),
+            AnalysisException, "UNRESOLVED_COLUMN.WITH_SUGGESTION", "42703",
+        ),
+        (
+            FabricRemoteError("Arithmetic failed.", spark_exception="ArithmeticException"),
+            ArithmeticException, None, None,
+        ),
+        (
+            FabricRemoteError(
+                "Fabric rejected [MLV_NOT_FOUND].",
+                spark_exception="AnalysisException", condition="MLV_NOT_FOUND",
+            ),
+            AnalysisException, "MLV_NOT_FOUND", None,
+        ),
+    ],
+)
+def test_remote_failures_raise_typed_spark_exceptions(
+    connected: tuple[SparkSession, FakeBackend, LocalBridge],
+    error: FabricRemoteError, expected: type[Exception], condition: str | None,
+    sql_state: str | None,
+) -> None:
+    session, backend, _ = connected
+    backend.error = error
+    with pytest.raises(expected) as raised:
+        session.sql("SELECT 1").show()
+    assert isinstance(raised.value, SparkConnectGrpcException)
+    assert raised.value.getCondition() == condition
+    assert raised.value.getSqlState() == sql_state
+    assert not raised.value.getMessageParameters()
+    assert str(error) in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FabricLivyError("The remote Spark preview failed."),
+        FabricRemoteError("Unlisted.", spark_exception="SecretException"),
+        FabricLivyError("The remote Spark write failed. Data may have changed."),
+    ],
+)
+def test_unrecognized_and_write_failures_stay_untyped(
+    connected: tuple[SparkSession, FakeBackend, LocalBridge], error: FabricLivyError,
+) -> None:
+    session, backend, _ = connected
+    backend.error = error
+    with pytest.raises(SparkConnectGrpcException) as raised:
+        session.sql("SELECT 1").show()
+    assert not isinstance(raised.value, AnalysisException)
+    assert raised.value.getCondition() is None
+    assert raised.value.getSqlState() is None
 
 
 def test_plans_deeper_than_the_decoder_fail_with_an_actionable_message(

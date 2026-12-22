@@ -83,6 +83,16 @@ last cleanup message explains why the workload failed.
   Known exception classes are identified without copying remote SQL, object
   names, values, credentials or tracebacks. Full diagnostics remain in the
   Fabric Spark driver logs; unrecognized failures use a redacted message.
+  Failed reads and analysis requests raise the matching PySpark exception
+  (`AnalysisException`, `ParseException`, `ArithmeticException`,
+  `NumberFormatException`, `IllegalArgumentException`, `SparkRuntimeException`,
+  `QueryExecutionException` or `PythonException`), so `except AnalysisException:`
+  works. `getCondition()` and `getSqlState()` return the condition and SQLSTATE for
+  the six recognized analysis conditions and are `None` otherwise. Message
+  parameters are always empty. Write failures and unrecognized failures stay
+  `SparkConnectGrpcException`, because a failed write may still have changed data.
+  Materialized lake view and Fabric streaming table statements run as writes, so
+  their `[MLV_...]` conditions stay in the message only (see below).
   After a confirmed terminal, recognized read-analysis failure, a new operation
   can use the same owned session/REPL following a health/identity check. The
   failed statement is never replayed. This recovery is disabled for writes,
