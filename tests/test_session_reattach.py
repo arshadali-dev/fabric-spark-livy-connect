@@ -527,6 +527,8 @@ def test_probe_results_are_strictly_bounded() -> None:
     probe = parse_probe(valid, max_objects=4, max_streams=2)
     assert probe.marker == marker and probe.streams[0].active
     assert parse_probe({"marker": None}, max_objects=4, max_streams=2).marker is None
+    unnamed = {**valid, "streams": [[op_id, run, run, None, False, True, True]]}
+    assert parse_probe(unnamed, max_objects=4, max_streams=2).streams[0].name is None
     for change in (
         {"marker": "x"}, {"objects": [[op_id, "evil", False, False, True]]},
         {"functions": [[op_id, "a b", True]]}, {"streams": [[op_id, run, run, "q", 1, 1, 1]]},

@@ -121,6 +121,36 @@ def test_keepalive_never_creates_a_session_and_skips_while_busy(fabric: FakeFabr
         client.close()
 
 
+def test_keepalive_resumes_after_analysis_error_recovery(fabric: FakeFabric) -> None:
+    class AnalysisException(Exception):
+        """The simulated driver reports the exception's type name to the client."""
+
+    def missing(query: str) -> Any:
+        raise AnalysisException("[TABLE_OR_VIEW_NOT_FOUND] The table cannot be found.")
+
+    client = make("off", keepalive_interval=60)
+    try:
+        show(client)
+        spark = fabric.session().namespace["spark"]
+        original = spark.sql
+        spark.sql = missing
+        with pytest.raises(FabricLivyError, match="TABLE_OR_VIEW_NOT_FOUND"):
+            show(client)
+        spark.sql = original
+        calls = len(fabric.calls)
+        assert client._keepalive_tick() is True
+        assert len(fabric.calls) == calls and keepalives(fabric) == []
+        for sent in (1, 2):
+            # The first read recovers the session; the second is an ordinary read.
+            show(client)
+            assert client._keepalive_tick() is True
+            assert len(keepalives(fabric)) == sent
+            assert not client._recovery_pending
+        assert sum(call[:2] == ("POST", "/sessions") for call in fabric.calls) == 1
+    finally:
+        client.close()
+
+
 def test_keepalive_preserves_health_reuse_state_and_the_operation_journal(
     fabric: FakeFabric, cache: Path,
 ) -> None:

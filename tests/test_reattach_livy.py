@@ -69,9 +69,18 @@ class SimulatedCrash(BaseException):
 # Simulated Fabric driver ---------------------------------------------------------
 
 
+class FakeRdd:
+    def __init__(self) -> None:
+        self.unpersisted = False
+
+    def unpersist(self, blocking: bool = False) -> None:
+        self.unpersisted = True
+
+
 class FakeFrame:
     def __init__(self) -> None:
         self.storage: Any = None
+        self.checkpoint_rdd = FakeRdd()
 
     def persist(self, level: Any) -> FakeFrame:
         self.storage = level
@@ -79,6 +88,17 @@ class FakeFrame:
 
     def unpersist(self, blocking: bool = False) -> None:
         self.storage = None
+
+    def localCheckpoint(self, eager: bool = True, storageLevel: Any = None) -> FakeFrame:
+        checkpointed = FakeFrame()
+        checkpointed.storage = storageLevel or "checkpoint"
+        return checkpointed
+
+    def logicalPlan(self) -> FakeFrame:
+        return self
+
+    def rdd(self) -> FakeRdd:
+        return self.checkpoint_rdd
 
     def collect(self) -> list[Any]:
         return []
@@ -403,13 +423,24 @@ def persist(client: LivyClient) -> RemoteObject:
     return obj
 
 
+def local_checkpoint(client: LivyClient) -> RemoteObject:
+    obj = RemoteObject(
+        str(uuid4()), "_fabric_owned_" + uuid4().hex, checkpoint=True, local_checkpoint=True,
+    )
+    client.remote_state(
+        "checkpoint", obj, DataFramePreview(("_df0 = FakeFrame()",), "_df0"),
+        local=True, eager=False,
+    )
+    return obj
+
+
 def register(client: LivyClient, name: str = "my_udf") -> None:
     client.register_python_function(
         name, DataFramePreview((f"spark.udf.register({name!r}, None)",), "None"),
     )
 
 
-def start(client: LivyClient, name: str = "q1") -> tuple[str, str, str | None]:
+def start(client: LivyClient, name: str | None = "q1") -> tuple[str, str, str | None]:
     return client.start_stream(
         CompiledStreamStart((f"_writer = FakeWriter({name!r})",), "_writer.start()", name),
     )
@@ -470,6 +501,79 @@ def test_off_mode_creates_no_files_generates_no_registry_code_and_keeps_requests
     assert "_fabric_reattach" not in fabric.session().namespace
     assert fabric.calls[-1][:2] == ("DELETE", "/sessions/s1")
     assert not cache.exists() or not any(cache.rglob("*"))
+
+
+# Owned remote objects ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("create", [persist, local_checkpoint])
+def test_owned_objects_are_released_at_close(
+    fabric: FakeFabric, cache: Path, create: Callable[[LivyClient], RemoteObject],
+) -> None:
+    client = make("off")
+    obj = create(client)
+    namespace = fabric.session().namespace
+    frame = namespace[obj.variable]
+    rdd = namespace.get(obj.variable + "_checkpoint_rdd")
+    assert frame.storage is not None
+    assert (rdd is not None) == obj.local_checkpoint
+    submitted = len(fabric.codes)
+    client.close()
+    assert len(fabric.codes) == submitted + 1 and obj.variable in fabric.codes[-1]
+    assert frame.storage is None
+    assert rdd is None or rdd.unpersisted
+    assert fabric.paths()[-1] == ("DELETE", "/sessions/s1")
+
+
+def test_removed_object_is_not_released_again_at_close(fabric: FakeFabric, cache: Path) -> None:
+    client = make("off")
+    obj = persist(client)
+    frame = fabric.session().namespace[obj.variable]
+    client.remote_state("remove", obj, blocking=True)
+    assert frame.storage is None and obj.variable not in fabric.session().namespace
+    submitted = len(fabric.codes)
+    client.close()
+    assert len(fabric.codes) == submitted
+    assert fabric.paths()[-1] == ("DELETE", "/sessions/s1")
+
+
+def test_removed_checkpoint_stays_owned_until_close(fabric: FakeFabric, cache: Path) -> None:
+    client = make("off")
+    obj = local_checkpoint(client)
+    namespace = fabric.session().namespace
+    frame, rdd = namespace[obj.variable], namespace[obj.variable + "_checkpoint_rdd"]
+    client.remote_state("remove", obj, blocking=True)
+    # Another checkpoint or a view may still depend on the backing RDD.
+    assert frame.storage is not None and not rdd.unpersisted
+    client.close()
+    assert frame.storage is None and rdd.unpersisted
+
+
+@pytest.mark.parametrize("create", [persist, local_checkpoint])
+def test_analysis_error_is_fatal_once_the_client_owns_remote_state(
+    fabric: FakeFabric, cache: Path, create: Callable[[LivyClient], RemoteObject],
+) -> None:
+    class AnalysisException(Exception):
+        """The simulated driver reports the exception's type name to the client."""
+
+    def missing(query: str) -> FakeFrame:
+        raise AnalysisException("[TABLE_OR_VIEW_NOT_FOUND] The table cannot be found.")
+
+    client = make("off")
+    create(client)
+    spark = fabric.session().namespace["spark"]
+    original = spark.sql
+    spark.sql = missing
+    with pytest.raises(FabricLivyError, match="TABLE_OR_VIEW_NOT_FOUND"):
+        show(client)
+    spark.sql = original
+    submitted = len(fabric.codes)
+    with pytest.raises(FabricLivyError, match="prior operation failed"):
+        show(client)
+    assert len(fabric.codes) == submitted
+    with pytest.raises(FabricLivyError, match="cleanup could not be confirmed"):
+        client.close()
+    assert fabric.paths()[-1] == ("DELETE", "/sessions/s1")
 
 
 # Creation (B1), marker (B4) and records -------------------------------------------
@@ -727,13 +831,14 @@ def test_completed_write_with_lost_reply_is_recovered_as_succeeded(
     attached.close()
 
 
+@pytest.mark.parametrize("name", ["q1", None])
 def test_stream_start_outcome_is_recovered_from_the_typed_result(
-    fabric: FakeFabric, cache: Path, monkeypatch: pytest.MonkeyPatch,
+    fabric: FakeFabric, cache: Path, monkeypatch: pytest.MonkeyPatch, name: str | None,
 ) -> None:
     client = make(allow_streaming=True)
     client.attach()
     with crash_after_writes(monkeypatch, 2), pytest.raises(SimulatedCrash):
-        start(client)
+        start(client, name)
     kill(client)
     attached = make(allow_streaming=True)
     snapshot = attached.attach()
@@ -742,6 +847,7 @@ def test_stream_start_outcome_is_recovered_from_the_typed_result(
     )
     assert not snapshot.info.fenced and len(snapshot.streams) == 1
     query = snapshot.streams[0]
+    assert query[2] == name
     assert attached.stream_command(StreamCommand("status", query=query[:2]))["active"] is True
     attached.close()
 
@@ -786,10 +892,42 @@ def test_read_with_unknown_outcome_is_reported_but_not_fenced(
     client.attach()
     with crash_after_writes(monkeypatch, 1), pytest.raises(SimulatedCrash):
         show(client)
+    in_flight = record(cache).in_flight
+    assert in_flight is not None and in_flight.kind == "read"
     kill(client)
     info = make().attach().info
     assert info.previous_operation == session_reattach.PreviousOperation("read", "unknown")
     assert not info.fenced
+    saved = record(cache)
+    assert saved.in_flight is None and saved.previous is None
+    # An unknown read outcome is reported but never recorded as a disposition.
+    assert saved.last_disposition is None or saved.last_disposition.op_id != in_flight.op_id
+
+
+def test_failed_read_is_recorded_as_failed_disposition(
+    fabric: FakeFabric, cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make()
+    client.attach()
+
+    def fail(query: str) -> FakeFrame:
+        raise RuntimeError("remote read failure")
+
+    fabric.session().namespace["spark"].sql = fail
+    with crash_after_writes(monkeypatch, 2), pytest.raises(SimulatedCrash):
+        show(client)
+    in_flight = record(cache).in_flight
+    assert in_flight is not None and in_flight.kind == "read"
+    assert in_flight.statement_id is not None
+    kill(client)
+    info = make().attach().info
+    assert info.previous_operation == session_reattach.PreviousOperation("read", "failed")
+    assert not info.fenced
+    saved = record(cache)
+    assert saved.in_flight is None and saved.previous is None
+    assert saved.last_disposition == session_reattach.Disposition(
+        in_flight.op_id, "read", "failed",
+    )
 
 
 def test_fenced_attach_after_a_stale_verify_still_reports_the_write(
