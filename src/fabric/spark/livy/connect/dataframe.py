@@ -187,6 +187,66 @@ _FUNCTIONS.update(
         "sha2": (2, 2),
     }
 )
+# Side-effect-free built-ins. Reflection, file/identity, error-raising, XML and functions
+# whose results the bridge cannot return (VARIANT, TIME, collations, sketches) stay out.
+for _names, _arity in (
+    (
+        "md5 sha sha1 crc32 lcase ucase soundex quote char chr factorial rint cot csc sec "
+        "bit_count flatten map_keys map_values map_entries map_from_entries array_compact "
+        "array_size cardinality json_array_length json_object_keys is_valid_utf8 "
+        "make_valid_utf8 validate_utf8 try_validate_utf8 url_encode url_decode "
+        "try_url_decode typeof nullifzero zeroifnull date_from_unix_date weekday dayname "
+        "monthname inline inline_outer count_if median std some bit_and bit_or "
+        "bit_xor array_agg try_avg try_sum",
+        (1, 1),
+    ),
+    (
+        "e pi curdate now current_timezone current_database current_schema current_catalog "
+        "monotonically_increasing_id spark_partition_id",
+        (0, 0),
+    ),
+    (
+        "left right repeat find_in_set encode regexp regexp_count regexp_substr equal_null "
+        "shiftleft shiftright shiftrightunsigned bit_get getbit try_add try_subtract "
+        "try_multiply try_divide try_mod date_diff dateadd date_part datepart extract "
+        "array_append array_prepend array_repeat arrays_overlap get try_element_at "
+        "map_contains_key map_from_arrays get_json_object session_window max_by min_by "
+        "histogram_numeric regr_avgx regr_avgy regr_count regr_intercept regr_r2 regr_slope "
+        "regr_sxx regr_sxy regr_syy to_char to_varchar to_number try_to_number",
+        (2, 2),
+    ),
+    (
+        "btrim to_binary try_to_binary to_json schema_of_json schema_of_csv to_csv "
+        "to_timestamp_ltz to_timestamp_ntz try_to_timestamp try_to_date to_unix_timestamp "
+        "first_value last_value mode listagg string_agg",
+        (1, 2),
+    ),
+    (
+        "replace levenshtein position regexp_extract_all regexp_instr parse_url "
+        "try_parse_url from_json from_csv approx_percentile percentile convert_timezone",
+        (2, 3),
+    ),
+    ("conv make_date array_insert slice", (3, 3)),
+    ("str_to_map sentences", (1, 3)),
+    ("randn", (0, 1)),
+):
+    for _name in _names.split():
+        _FUNCTIONS[_name] = _arity
+_FUNCTIONS.update(
+    {
+        "overlay": (3, 4),
+        "mask": (1, 5),
+        "make_dt_interval": (0, 4),
+        "width_bucket": (4, 4),
+        "window": (2, 4),
+        "elt": (2, _MAX_NODES),
+        "printf": (1, _MAX_NODES),
+        "arrays_zip": (1, _MAX_NODES),
+        "map_concat": (0, _MAX_NODES),
+        "json_tuple": (2, _MAX_NODES),
+        "named_struct": (2, _MAX_NODES),
+    }
+)
 _SQL_FUNCTIONS = set(_FUNCTIONS) | {
     "case",
     "if",
@@ -1534,7 +1594,7 @@ class _Compiler:
         if (
             arity is None
             or not arity[0] <= len(args) <= arity[1]
-            or (name == "map" and len(args) % 2)
+            or (name in {"map", "named_struct"} and len(args) % 2)
         ):
             raise UnsupportedOperationError(
                 f"Unsupported DataFrame function or argument count: {name}."

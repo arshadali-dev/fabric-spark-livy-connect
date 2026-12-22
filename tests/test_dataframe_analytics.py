@@ -446,10 +446,64 @@ def test_pivot_explicit_values(spark: SparkSession) -> None:
         F.col("a")["field"],
         F.col("a")[0],
         F.isnan("x"),
+        F.md5("x"),
+        F.crc32("x"),
+        F.left("x", F.lit(2)),
+        F.replace("x", F.lit("a"), F.lit("b")),
+        F.levenshtein("x", "y", 2),
+        F.try_divide("x", "y"),
+        F.make_date("y", "m", "d"),
+        F.date_part(F.lit("YEAR"), "x"),
+        F.conv("x", 16, 10),
+        F.slice("a", 1, 2),
+        F.map_keys("m"),
+        F.named_struct(F.lit("p"), "x", F.lit("q"), "y"),
+        F.get_json_object("x", "$.a"),
+        F.from_json("x", "a INT", {"mode": "PERMISSIVE"}),
+        F.to_json("m"),
+        F.window("ts", "10 minutes", "5 minutes"),
+        F.mask("x"),
+        F.overlay("x", F.lit("z"), F.lit(1)),
     ],
 )
 def test_builtin_function_plans(spark: SparkSession, column: Any) -> None:
     replay(spark.table("t").select(column))
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        F.count_if(F.col("x") > 1),
+        F.max_by("x", "y"),
+        F.median("x"),
+        F.mode("x", True),
+        F.percentile("x", F.lit(0.5)),
+        F.listagg("x", F.lit(",")),
+        F.regr_slope("x", "y"),
+    ],
+)
+def test_added_aggregate_function_plans(spark: SparkSession, column: Any) -> None:
+    replay(spark.table("t").groupBy("g").agg(column.alias("v")))
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        F.reflect(F.lit("java.lang.System"), F.lit("getenv")),
+        F.java_method(F.lit("java.lang.System"), F.lit("getenv")),
+        F.input_file_name(),
+        F.current_user(),
+        F.raise_error(F.lit("x")),
+        F.parse_json("x"),
+        F.product("x"),
+        F.uuid(),
+        F.make_ym_interval(F.lit(1)),
+        F.named_struct(F.lit("p"), "x", F.lit("q")),
+    ],
+)
+def test_functions_outside_the_allowlist_stay_rejected(spark: SparkSession, column: Any) -> None:
+    with pytest.raises(UnsupportedOperationError, match="Unsupported DataFrame function"):
+        compile_plan(spark.table("t").select(column))
 
 
 @pytest.mark.parametrize(

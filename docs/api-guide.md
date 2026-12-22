@@ -378,6 +378,23 @@ interval steps. Function arity, expression-depth and plan-size limits apply.
 This built-in expression profile does not enable Python by
 itself; serialized UDFs require the separate explicit session opt-in below.
 
+The allowlist also covers side-effect-free built-ins: hashing (`md5`, `sha`, `sha1`,
+`crc32`); strings (`left`, `right`, `repeat`, `replace`, `levenshtein`, `btrim`,
+`overlay`, `position`, `mask`, `printf`, `regexp_count`/`_extract_all`/`_substr`/`_instr`,
+`to_char`/`to_number`, URL and UTF-8 helpers); `try_add`/`try_subtract`/`try_multiply`/
+`try_divide`/`try_mod`; math (`conv`, shifts, `factorial`, `width_bucket`, bit helpers);
+dates (`make_date`, `make_dt_interval`, `date_part`/`extract`, `date_diff`, `dateadd`,
+`convert_timezone`, `window`, `session_window`, `to_timestamp_ntz`/`_ltz`, `try_to_*`);
+arrays/maps/structs (`slice`, `flatten`, `array_append`/`_prepend`/`_insert`/`_compact`,
+`arrays_zip`, `map_keys`/`_values`/`_entries`/`_concat`, `named_struct`, `inline`);
+JSON/CSV (`get_json_object`, `json_tuple`, `from_json`, `to_json`, `schema_of_json`,
+`from_csv`, `to_csv`); and aggregates (`count_if`, `max_by`, `min_by`, `median`, `mode`,
+`percentile`, `approx_percentile`, `listagg`/`string_agg`, `regr_*`, `bit_and`/`_or`/`_xor`).
+Reflection (`reflect`, `java_method`), file and identity functions (`input_file_name`,
+`current_user`), error raisers, XML/XPath and functions whose results the bridge cannot
+return (VARIANT, TIME, year-month intervals, sketches) remain rejected. `uuid` and
+`product` are rejected because Spark SQL does not accept the client's call form.
+
 Direct `explode`/`explode_outer` support two output aliases for map results;
 `posexplode`/`posexplode_outer` support two or three for array/map results.
 Spark checks that aliases match the actual input type. Multi-output aliases
@@ -711,8 +728,9 @@ Client-local paths are never uploaded.
 Streaming DataFrames reuse the batch transformation subset (projections,
 filters, supported joins and aggregations) plus
 `withWatermark(column, "<1-999999> seconds|minutes|hours|days")`. The event-time
-`window()`/`session_window()` grouping functions are not in the function
-allowlist. A streaming DataFrame can only start a query or answer
+`window()`/`session_window()` grouping functions are in the function allowlist;
+windowed streaming aggregations have offline coverage only, not live validation.
+A streaming DataFrame can only start a query or answer
 `schema`/`columns`/`printSchema`/`isStreaming`/`explain`; batch actions, writes,
 views, cache and checkpoints reject it before any remote call. Streaming plans
 cannot include `spark.sql(...)` relations; build static join or union inputs

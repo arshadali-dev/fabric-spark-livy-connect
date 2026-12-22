@@ -148,6 +148,25 @@ def test_live_partitioning_sampling_and_summaries(live_spark: FabricSparkSession
         assert sorted(tuple(row) for row in long.collect()) == [(1, "a", 10), (1, "b", 20)]
 
 
+def test_live_added_builtin_functions(live_spark: FabricSparkSession) -> None:
+    row = live_spark.range(1).select(
+        F.md5(F.lit("abc")), F.sha1(F.lit("abc")), F.crc32(F.lit("abc")),
+        F.soundex(F.lit("Robert")), F.left(F.lit("spark"), F.lit(2)),
+        F.right(F.lit("spark"), F.lit(2)), F.repeat(F.lit("ab"), 3),
+        F.try_divide(F.lit(1), F.lit(0)),
+        F.date_diff(F.lit(date(2026, 12, 23)), F.lit(date(2026, 12, 1))),
+        F.array_append(F.array(F.lit(1), F.lit(2)), F.lit(3)),
+    ).first()
+    assert tuple(row) == (
+        "900150983cd24fb0d6963f7d28e17f72", "a9993e364706816aba3e25717850c26c9cd0d89d",
+        891568578, "R163", "sp", "rk", "ababab", None, 22, [1, 2, 3],
+    )
+    totals = live_spark.range(10).agg(
+        F.count_if(F.col("id") % 2 == 0).alias("even"), F.median("id").alias("median"),
+    ).first()
+    assert (totals.even, totals.median) == (5, 4.5)
+
+
 def test_live_relational_analytics(live_spark: FabricSparkSession) -> None:
     spark = live_spark
     numbers = spark.range(1, 11).withColumn("squared", F.col("id") * F.col("id"))
