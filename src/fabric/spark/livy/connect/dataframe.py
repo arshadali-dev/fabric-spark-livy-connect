@@ -1604,6 +1604,7 @@ class _Compiler:
             if (
                 rsd.WhichOneof("expr_type") != "literal"
                 or rsd.literal.WhichOneof("literal_type") != "double"
+                or not math.isfinite(rsd.literal.double)
             ):
                 raise UnsupportedOperationError(
                     "approx_count_distinct rsd must be a finite double literal."
@@ -1705,6 +1706,11 @@ class _Compiler:
 
     def literal(self, value: expressions.Expression.Literal, depth: int) -> str:
         kind = value.WhichOneof("literal_type")
+        if kind in {"float", "double"} and not math.isfinite(getattr(value, kind)):
+            self._visit(depth)
+            number = getattr(value, kind)
+            text = "nan" if math.isnan(number) else "inf" if number > 0 else "-inf"
+            return f"_f.lit(float({text!r})).cast({_NUMERIC_TYPES[kind]!r})"
         if kind in _NUMERIC_TYPES:
             return f"_f.lit({self.literal_value(value, depth)!r}).cast({_NUMERIC_TYPES[kind]!r})"
         if kind in {"string", "boolean"}:
@@ -1756,6 +1762,19 @@ class _Compiler:
                     "for example with Decimal.quantize()."
                 )
             return f"_f.lit({decimal.value!r}).cast('decimal({precision},{scale})')"
+        if kind == "day_time_interval":
+            self._visit(depth)
+            # make_dt_interval keeps microsecond precision and Spark's interval day to second.
+            # Days and seconds share the interval's sign: floor division would put the most
+            # negative values one day below the range Spark multiplies days within.
+            micros = value.day_time_interval
+            days, rest = divmod(abs(micros), 86_400_000_000)
+            sign = -1 if micros < 0 else 1
+            seconds = f"{'-' if sign < 0 else ''}{rest // 1_000_000}.{rest % 1_000_000:06d}"
+            return (
+                f"_f.make_dt_interval(_f.lit({sign * days}), _f.lit(0), _f.lit(0), "
+                f"_f.lit({seconds!r}).cast('decimal(18,6)'))"
+            )
         raise UnsupportedOperationError(f"Unsupported DataFrame literal: {kind}.")
 
     def datatype(self, value: types.DataType, depth: int) -> str:

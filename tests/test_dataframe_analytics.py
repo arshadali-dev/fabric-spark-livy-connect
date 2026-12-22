@@ -523,6 +523,47 @@ def test_literal_client_types(spark: SparkSession, literal: Any) -> None:
 
 
 @pytest.mark.parametrize(
+    ("literal", "fragment"),
+    [
+        (float("nan"), "_f.lit(float('nan')).cast('double')"),
+        (float("inf"), "_f.lit(float('inf')).cast('double')"),
+        (-float("inf"), "_f.lit(float('-inf')).cast('double')"),
+        (
+            datetime.timedelta(days=1, seconds=2, microseconds=3),
+            "_f.make_dt_interval(_f.lit(1), _f.lit(0), _f.lit(0), "
+            "_f.lit('2.000003').cast('decimal(18,6)'))",
+        ),
+        (
+            -datetime.timedelta(microseconds=1),
+            "_f.make_dt_interval(_f.lit(0), _f.lit(0), _f.lit(0), "
+            "_f.lit('-0.000001').cast('decimal(18,6)'))",
+        ),
+        (
+            -datetime.timedelta(days=2, microseconds=1),
+            "_f.make_dt_interval(_f.lit(-2), _f.lit(0), _f.lit(0), "
+            "_f.lit('-0.000001').cast('decimal(18,6)'))",
+        ),
+        # The int64 extremes: days * micros-per-day must stay within Spark's range.
+        (
+            datetime.timedelta(microseconds=2**63 - 1),
+            "_f.make_dt_interval(_f.lit(106751991), _f.lit(0), _f.lit(0), "
+            "_f.lit('14454.775807').cast('decimal(18,6)'))",
+        ),
+        (
+            datetime.timedelta(microseconds=-(2**63)),
+            "_f.make_dt_interval(_f.lit(-106751991), _f.lit(0), _f.lit(0), "
+            "_f.lit('-14454.775808').cast('decimal(18,6)'))",
+        ),
+    ],
+)
+def test_non_finite_and_interval_literals(
+    spark: SparkSession, literal: Any, fragment: str,
+) -> None:
+    program, _ = replay(spark.table("t").select(F.lit(literal)))
+    assert fragment in program.statements[-1]
+
+
+@pytest.mark.parametrize(
     ("value", "expected"),
     [
         ("1.23", "decimal(10,2)"),
@@ -633,6 +674,12 @@ def test_approx_count_distinct_rejects_nonliteral_rsd_before_submission(
         compile_plan(spark.table("t").select(
             F.call_function("approx_count_distinct", F.col("id"), F.col("rsd")),
         ))
+
+
+@pytest.mark.parametrize("rsd", [float("nan"), float("inf"), -float("inf")])
+def test_approx_count_distinct_rejects_non_finite_rsd(spark: SparkSession, rsd: float) -> None:
+    with pytest.raises(UnsupportedOperationError, match="finite double literal"):
+        compile_plan(spark.table("t").agg(F.approx_count_distinct("id", rsd)))
 
 
 @pytest.mark.parametrize(

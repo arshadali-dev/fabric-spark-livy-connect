@@ -270,9 +270,9 @@ def test_unknown_protocol_fields_remain_rejected(spark: SparkSession) -> None:
 def test_map_arguments_keep_literal_type_guards(spark: SparkSession) -> None:
     relation = plan(spark.table("events").select(F.create_map(F.lit(1), F.lit(2))))
     relation.project.expressions[0].unresolved_function.arguments[1].CopyFrom(
-        expressions.Expression(literal=expressions.Expression.Literal(double=float("nan")))
+        expressions.Expression(literal=expressions.Expression.Literal(byte=200))
     )
-    with pytest.raises(UnsupportedOperationError, match="finite"):
+    with pytest.raises(UnsupportedOperationError, match="outside its type range"):
         compile_dataframe(relation)
 
 

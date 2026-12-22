@@ -1,9 +1,10 @@
 """Opt-in, read-only Fabric checks using generated data, not user tables."""
 
+import math
 import os
 import runpy
 from collections.abc import Iterator
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -165,6 +166,20 @@ def test_live_added_builtin_functions(live_spark: FabricSparkSession) -> None:
         F.count_if(F.col("id") % 2 == 0).alias("even"), F.median("id").alias("median"),
     ).first()
     assert (totals.even, totals.median) == (5, 4.5)
+
+
+def test_live_non_finite_and_interval_literals(live_spark: FabricSparkSession) -> None:
+    row = live_spark.range(1).select(
+        F.lit(float("nan")).alias("nan"), F.lit(float("inf")).alias("inf"),
+        F.lit(-float("inf")).alias("ninf"),
+        F.lit(timedelta(days=1, seconds=3, microseconds=5)).alias("delta"),
+        F.lit(timedelta(microseconds=-1)).alias("negative"),
+        F.lit(timedelta(microseconds=-(2**63))).alias("minimum"),
+    ).first()
+    assert math.isnan(row.nan) and row.inf == math.inf and row.ninf == -math.inf
+    assert row.delta == timedelta(days=1, seconds=3, microseconds=5)
+    assert row.negative == timedelta(microseconds=-1)
+    assert row.minimum == timedelta(microseconds=-(2**63))
 
 
 def test_live_relational_analytics(live_spark: FabricSparkSession) -> None:
