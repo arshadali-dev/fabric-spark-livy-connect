@@ -113,6 +113,12 @@ last cleanup message explains why the workload failed.
   delete its `Tables/<schema>/<name>` folder in OneLake. Create and refresh these
   tables from a Fabric notebook instead. See
   [Fabric streaming tables](api-guide.md#fabric-streaming-tables-opt-in).
+- **"The plan nests more deeply than the local bridge can decode":** the local
+  protobuf decoder accepts about 100 nesting levels, which is roughly 48 chained
+  DataFrame transformations such as repeated `withColumn` calls. Nothing was sent
+  to Fabric and the client stays usable. Add columns with one `withColumns({...})`
+  or `select(...)`, or materialize an intermediate result with `localCheckpoint()`
+  or a table and continue from it.
 - **Typed result exceeds `max_result_rows` or `max_result_bytes`:** a complete,
   recognized remote size-limit rejection from a read returns no partial result
   and leaves the same client usable. Request fewer rows/columns or a smaller

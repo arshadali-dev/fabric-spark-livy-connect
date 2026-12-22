@@ -159,6 +159,41 @@ def _request(session_id: str, operation_id: str) -> pb.ExecutePlanRequest:
     return request
 
 
+def test_plans_deeper_than_the_decoder_fail_with_an_actionable_message(
+    connected: tuple[SparkSession, FakeBackend, LocalBridge],
+) -> None:
+    session, backend, _ = connected
+    frame = session.sql("SELECT 1 AS id")
+    for index in range(60):
+        frame = frame.withColumn(f"c{index}", frame["id"])
+    with pytest.raises(PySparkException, match="nests more deeply") as raised:
+        frame.show()
+    assert "UNIMPLEMENTED" in str(raised.value)
+    assert "deserializing" not in str(raised.value)
+    assert backend.dataframe_calls == []
+    session.sql("SELECT 2 AS id").show()  # The bridge keeps serving the session.
+    assert backend.calls[-1][0] == "SELECT 2 AS id"
+
+
+def test_undecodable_requests_fail_without_running(
+    connected: tuple[SparkSession, FakeBackend, LocalBridge],
+) -> None:
+    _, backend, bridge = connected
+    with grpc.secure_channel(
+        bridge.connection.split("/")[2].split(";")[0].replace("localhost", "127.0.0.1"),
+        grpc.local_channel_credentials(),
+    ) as channel:
+        call = channel.unary_unary(
+            "/spark.connect.SparkConnectService/AnalyzePlan",
+            request_serializer=lambda value: value, response_deserializer=lambda value: value,
+        )
+        with pytest.raises(grpc.RpcError) as raised:
+            call(b"\xff\xff\xff", timeout=10)
+    assert raised.value.code() == grpc.StatusCode.UNIMPLEMENTED
+    assert "could not be decoded" in raised.value.details()
+    assert backend.calls == [] and backend.dataframe_calls == []
+
+
 @pytest.mark.parametrize("dataframe", [False, True])
 def test_replay_and_release_never_reexecute(
     connected: tuple[SparkSession, FakeBackend, LocalBridge],

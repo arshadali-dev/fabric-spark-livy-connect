@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 import grpc
 import pyarrow as pa
 from google.protobuf import any_pb2
+from google.protobuf.message import DecodeError
 from google.rpc import code_pb2, error_details_pb2, status_pb2
 from grpc_status import rpc_status
 from pyspark.sql.connect.proto import base_pb2 as pb
@@ -229,6 +230,61 @@ def _streaming_status(error: FabricStreamingQueryError) -> grpc.Status:
     return rpc_status.to_status(status_pb2.Status(
         code=code_pb2.INTERNAL, message=str(error), details=[detail],
     ))
+
+
+_TOO_DEEP = (
+    "The plan nests more deeply than the local bridge can decode (protobuf allows about "
+    "100 levels, roughly 48 chained DataFrame transformations). Combine steps with "
+    "withColumns/select, or materialize an intermediate result with localCheckpoint() "
+    "or a table, and continue from it."
+)
+_UNDECODABLE = (
+    "The Spark Connect request could not be decoded by the local bridge; nothing was run."
+)
+
+
+class _Undecodable:
+    """Stands in for a request the bridge could not parse, so the RPC fails clearly."""
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+
+
+class _DecodeGuard(grpc.ServerInterceptor):
+    """Replace gRPC's opaque 'Exception deserializing request!' with an actionable status."""
+
+    def intercept_service(
+        self, continuation: Callable[[Any], Any], handler_call_details: Any,
+    ) -> Any:
+        handler = continuation(handler_call_details)
+        if handler is None or handler.request_streaming or handler.request_deserializer is None:
+            return handler
+        deserialize = handler.request_deserializer
+
+        def guarded(data: bytes) -> Any:
+            try:
+                return deserialize(data)
+            except DecodeError as error:
+                depth = "MaxDepth" in str(error) or "recursion" in str(error).lower()
+                return _Undecodable(_TOO_DEEP if depth else _UNDECODABLE)
+
+        def wrap(behavior: Callable[[Any, Any], Any]) -> Callable[[Any, Any], Any]:
+            def run(request: Any, context: grpc.ServicerContext) -> Any:
+                if isinstance(request, _Undecodable):
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, request.message)
+                return behavior(request, context)
+
+            return run
+
+        if handler.response_streaming:
+            return grpc.unary_stream_rpc_method_handler(
+                wrap(handler.unary_stream), request_deserializer=guarded,
+                response_serializer=handler.response_serializer,
+            )
+        return grpc.unary_unary_rpc_method_handler(
+            wrap(handler.unary_unary), request_deserializer=guarded,
+            response_serializer=handler.response_serializer,
+        )
 
 
 def _failure(error: FabricSparkError) -> tuple[grpc.StatusCode, str]:
@@ -1481,6 +1537,7 @@ class LocalBridge:
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="fabric-connect")
         self._server = grpc.server(
             self._executor,
+            interceptors=[_DecodeGuard()],
             options=[
                 (
                     "grpc.max_receive_message_length",

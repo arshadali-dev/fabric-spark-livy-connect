@@ -375,6 +375,9 @@ Supported expressions include `rand` (optional seed), `sequence`
 (optional step), `create_map`/SQL `map` (key/value pairs), `element_at`, and `sha2`.
 Their supported SQL-expression forms include date sequences with literal
 interval steps. Function arity, expression-depth and plan-size limits apply.
+Plans nested deeper than the local decoder allows (about 48 chained
+transformations) fail before submission with an UNIMPLEMENTED message; see
+[troubleshooting](troubleshooting.md#session-cleanup-and-troubleshooting).
 This built-in expression profile does not enable Python by
 itself; serialized UDFs require the separate explicit session opt-in below.
 

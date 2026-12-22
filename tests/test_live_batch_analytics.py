@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from dotenv import dotenv_values
+from pyspark.errors import PySparkException
 from pyspark.sql.connect import functions as F
 from pyspark.sql.connect.window import Window
 
@@ -180,6 +181,17 @@ def test_live_non_finite_and_interval_literals(live_spark: FabricSparkSession) -
     assert row.delta == timedelta(days=1, seconds=3, microseconds=5)
     assert row.negative == timedelta(microseconds=-1)
     assert row.minimum == timedelta(microseconds=-(2**63))
+
+
+def test_live_too_deep_plan_is_explained_and_the_session_stays_usable(
+    live_spark: FabricSparkSession,
+) -> None:
+    frame = live_spark.range(1)
+    for index in range(60):
+        frame = frame.withColumn(f"c{index}", F.lit(index))
+    with pytest.raises(PySparkException, match="nests more deeply"):
+        frame.collect()
+    assert live_spark.range(3).count() == 3
 
 
 def test_live_relational_analytics(live_spark: FabricSparkSession) -> None:
