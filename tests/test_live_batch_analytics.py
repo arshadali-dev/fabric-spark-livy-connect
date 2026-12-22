@@ -121,6 +121,33 @@ def test_live_approx_count_distinct_with_rsd(live_spark: FabricSparkSession) -> 
     assert frame.count() == 100
 
 
+def test_live_partitioning_sampling_and_summaries(live_spark: FabricSparkSession) -> None:
+    frame = live_spark.range(20).withColumn("group", F.col("id") % 3)
+    for shaped in (
+        frame.repartition(4), frame.repartition(3, "group"), frame.repartition("group"),
+        frame.coalesce(1), frame.repartitionByRange(2, "id"),
+        frame.repartitionById(3, F.col("group").cast("int")),
+    ):
+        assert sorted(row.id for row in shaped.collect()) == list(range(20))
+    ordered = frame.coalesce(1).sortWithinPartitions(F.col("id").desc())
+    assert [row.id for row in ordered.collect()][:3] == [19, 18, 17]
+    sampled = frame.sample(fraction=0.5, seed=7)
+    first = sorted(row.id for row in sampled.collect())
+    assert 0 < len(first) < 20 and first == sorted(row.id for row in sampled.collect())
+    described = {row.summary: row.id for row in frame.describe("id").collect()}
+    assert (described["count"], described["mean"], described["max"]) == ("20", "9.5", "19")
+    summary = {
+        row.summary: row.id
+        for row in frame.select("id").summary("count", "min", "75%").collect()
+    }
+    assert (summary["count"], summary["min"]) == ("20", "0") and "75%" in summary
+    wide = live_spark.createDataFrame([(1, 10, 20)], "id INT, a INT, b INT")
+    for long in (
+        wide.unpivot("id", ["a", "b"], "col", "val"), wide.melt("id", ["a", "b"], "col", "val"),
+    ):
+        assert sorted(tuple(row) for row in long.collect()) == [(1, "a", 10), (1, "b", 20)]
+
+
 def test_live_relational_analytics(live_spark: FabricSparkSession) -> None:
     spark = live_spark
     numbers = spark.range(1, 11).withColumn("squared", F.col("id") * F.col("id"))

@@ -291,7 +291,9 @@ API or a remote Spark Connect server.
 
 | Area | Supported subset |
 | --- | --- |
-| Inputs/basic transforms | Named tables, validated SELECT input, `range`, `select`/`selectExpr`, column add/rename/drop, casts, filters, limits, global sorting |
+| Inputs/basic transforms | Named tables, validated SQL query input, `range`, `select`/`selectExpr`, column add/rename/drop, casts, filters, limits, global and partition-local sorting |
+| Partitioning/sampling | `repartition` (count and/or columns), `coalesce`, `repartitionByRange`, `repartitionById`, `sample` with or without replacement |
+| Reshaping/statistics | `unpivot`/`melt`, `describe`, `summary` (count, mean, stddev, min, max, count_distinct, approx_count_distinct and percentiles such as `75%`) |
 | Joins | Inner, left/right/full outer, semi, anti, cross; key names/lists or supported Column conditions; explicit broadcast hints |
 | Sets/nulls | Union/union-by-name including missing columns; intersection/difference with all/distinct semantics; deduplication; null fill/drop/replace |
 | Aggregation | Global/grouped aggregation, `rollup`, `cube`, pivot with explicit values |
@@ -301,7 +303,7 @@ API or a remote Spark Connect server.
 | Results | `show`, `collect`, `count`, `head`, `first`, `take`, `toArrow`, `toPandas`, `toLocalIterator`, within the limits below |
 
 Not all options are supported: lateral/as-of joins, implicit pivot discovery,
-grouping sets, `tail`, partition-local sorting, overlapping renames, and
+grouping sets, `tail`, `randomSplit`, `sampleBy`, overlapping renames, and
 non-default cast modes remain rejected. Functions use a name/arity allowlist.
 Use distinct aliases in joins; after shape-changing operations, bind columns to
 the new output, not an earlier frame. Unsupported/stale bindings fail explicitly;

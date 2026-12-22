@@ -8,8 +8,9 @@ Names in a join's output are resolved by Spark against that output, not guessed
 from its inputs; Spark's analyzer rejects ambiguous output names.
 
 Supported families include projections, batch joins/set operations, null handling,
-groupBy/rollup/cube, explicit-value pivots, integer-bounded windows and native batch
-CSV/JSON/Parquet/text reads of remote paths (including Fabric Files/... paths).
+groupBy/rollup/cube, explicit-value pivots, integer-bounded windows, repartition/coalesce
+(hash, range and partition-ID), sample, partition-local sorts, describe/summary, unpivot
+and native batch CSV/JSON/Parquet/text reads of remote paths (including Fabric Files/... paths).
 Parameterless broadcast hints and multi-output explode/posexplode aliases are supported.
 Readers require an explicit built-in format; they never upload client files. Tail, schema
 dependent client-side rewrites, non-default cast modes and grouping sets are rejected. Streaming
@@ -24,7 +25,7 @@ opt-in, bounded payloads and matching preinstalled remote runtime dependencies.
 import datetime
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
@@ -366,6 +367,32 @@ def _named_table_options(options: Mapping[str, str]) -> dict[str, str]:
     return result
 
 
+def _names_list(values: Iterable[str], label: str) -> list[str]:
+    names = list(values)
+    if any(not name or "\x00" in name for name in names):
+        raise UnsupportedOperationError(f"A non-empty {label} without NUL is required.")
+    return names
+
+
+# DataFrame.summary statistics; anything else fails remotely after submission.
+_SUMMARY_STATISTICS = frozenset({
+    "count", "mean", "stddev", "min", "max", "count_distinct", "approx_count_distinct",
+})
+
+
+def _statistics(values: Iterable[str]) -> list[str]:
+    names = list(values)
+    for name in names:
+        if name not in _SUMMARY_STATISTICS and not re.fullmatch(
+            r"(?:100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)%", name
+        ):
+            raise UnsupportedOperationError(
+                f"Unsupported summary statistic: {name!r}. Use count, mean, stddev, min, "
+                "max, count_distinct, approx_count_distinct or a percentile such as '75%'."
+            )
+    return names
+
+
 def contains_streaming_read(relation: relations.Relation) -> bool:
     """Report whether a plan reads a stream or sets a watermark, without compiling it."""
     pending: list[Message] = [relation]
@@ -664,6 +691,12 @@ class _Compiler:
             "cached_remote_relation",
             "ml_relation",
             "with_watermark",
+            "repartition",
+            "repartition_by_expression",
+            "sample",
+            "describe",
+            "summary",
+            "unpivot",
         }
         if kind not in supported:
             raise UnsupportedOperationError(f"Unsupported DataFrame relation: {kind}.")
@@ -808,12 +841,22 @@ class _Compiler:
                 "replace": {"cols", "replacements"},
                 "to_df": {"column_names"},
                 "hint": {"name", "parameters"},
+                "repartition": {"num_partitions", "shuffle"},
+                "repartition_by_expression": {"partition_exprs", "num_partitions"},
+                "sample": {
+                    "lower_bound", "upper_bound", "with_replacement", "seed",
+                    "deterministic_order",
+                },
+                "describe": {"cols"},
+                "summary": {"statistics"},
+                "unpivot": {"ids", "values", "variable_column_name", "value_column_name"},
             }[kind]
             _only(value, {"input"} | allowed)
             source = self.relation(value.input, depth + 1)
             input_scope = self.scopes[source]
             if kind in {
                 "filter", "sort", "limit", "offset", "subquery_alias", "deduplicate", "hint",
+                "repartition", "repartition_by_expression", "sample",
             }:
                 scope = _Scope(
                     {key: list(items) for key, items in input_scope.bindings.items()},
@@ -872,10 +915,27 @@ class _Compiler:
             elif kind == "aggregate":
                 code = self.aggregate(source, value, depth, input_scope)
             elif kind == "sort":
-                if not value.is_global or not value.order:
-                    raise UnsupportedOperationError("Only non-empty global orderBy is supported.")
+                if not value.order:
+                    raise UnsupportedOperationError("A sort requires at least one order.")
                 orders = [self.sort_order(item, depth + 1, input_scope) for item in value.order]
-                code = f"{source}.orderBy({', '.join(orders)})"
+                # Like a Connect server, an unset is_global sorts within partitions.
+                method = "orderBy" if value.is_global else "sortWithinPartitions"
+                code = f"{source}.{method}({', '.join(orders)})"
+            elif kind == "repartition":
+                if value.num_partitions <= 0:
+                    raise UnsupportedOperationError("repartition/coalesce need numPartitions > 0.")
+                method = "repartition" if value.shuffle else "coalesce"
+                code = f"{source}.{method}({value.num_partitions})"
+            elif kind == "repartition_by_expression":
+                code = self.repartition_by_expression(source, value, depth, input_scope)
+            elif kind == "sample":
+                code = self.sample(source, value)
+            elif kind == "describe":
+                code = f"{source}.describe(*{_names_list(value.cols, 'describe column')!r})"
+            elif kind == "summary":
+                code = f"{source}.summary(*{_statistics(value.statistics)!r})"
+            elif kind == "unpivot":
+                code = self.unpivot(source, value, depth, input_scope)
             elif kind in {"limit", "offset"}:
                 count = getattr(value, kind)
                 if count < 0:
@@ -1101,6 +1161,75 @@ class _Compiler:
             self.expression(item, depth + 1, scope) for item in value.aggregate_expressions
         )
         return f"{code}.agg({values})"
+
+    def repartition_by_expression(
+        self, source: str, value: relations.RepartitionByExpression, depth: int, scope: _Scope,
+    ) -> str:
+        if value.HasField("num_partitions") and value.num_partitions <= 0:
+            raise UnsupportedOperationError("repartition needs numPartitions > 0.")
+        count = [str(value.num_partitions)] if value.HasField("num_partitions") else []
+        kinds = {item.WhichOneof("expr_type") for item in value.partition_exprs}
+        if kinds == {"direct_shuffle_partition_id"}:
+            if len(value.partition_exprs) != 1 or not count:
+                raise UnsupportedOperationError(
+                    "repartitionById needs numPartitions and one partition ID column."
+                )
+            item = value.partition_exprs[0]
+            _only(item, {"direct_shuffle_partition_id", "common"})
+            _only(item.direct_shuffle_partition_id, {"child"})
+            child = self.expression(item.direct_shuffle_partition_id.child, depth + 1, scope)
+            return f"{source}.repartitionById({count[0]}, {child})"
+        if kinds == {"sort_order"}:
+            orders = [
+                self.sort_order(item.sort_order, depth + 1, scope)
+                for item in value.partition_exprs
+            ]
+            return f"{source}.repartitionByRange({', '.join(count + orders)})"
+        if not kinds & {"sort_order", "direct_shuffle_partition_id"}:
+            columns = [self.expression(item, depth + 1, scope) for item in value.partition_exprs]
+            if not count and not columns:
+                raise UnsupportedOperationError("repartition needs numPartitions or columns.")
+            return f"{source}.repartition({', '.join(count + columns)})"
+        raise UnsupportedOperationError(
+            "Unsupported mix of range, ID and hash partitioning expressions."
+        )
+
+    def sample(self, source: str, value: relations.Sample) -> str:
+        # randomSplit sends lower bounds and deterministic ordering; only sample() is mapped.
+        if value.lower_bound != 0.0 or value.deterministic_order:
+            raise UnsupportedOperationError(
+                "Only DataFrame.sample is supported; randomSplit is not supported."
+            )
+        fraction = value.upper_bound
+        if not math.isfinite(fraction) or fraction < 0 or (
+            fraction > 1 and not value.with_replacement
+        ):
+            raise UnsupportedOperationError(
+                "sample needs a finite fraction >= 0, at most 1 without replacement."
+            )
+        seed = f", seed={value.seed}" if value.HasField("seed") else ""
+        return (
+            f"{source}.sample(withReplacement={bool(value.with_replacement)!r}, "
+            f"fraction={fraction!r}{seed})"
+        )
+
+    def unpivot(
+        self, source: str, value: relations.Unpivot, depth: int, scope: _Scope,
+    ) -> str:
+        if not value.variable_column_name or not value.value_column_name:
+            raise UnsupportedOperationError("unpivot needs variable and value column names.")
+        ids = [self.expression(item, depth + 1, scope) for item in value.ids]
+        values = "None"
+        if value.HasField("values"):
+            _only(value.values, {"values"})
+            if not value.values.values:
+                raise UnsupportedOperationError("unpivot needs at least one value column.")
+            columns = [self.expression(item, depth + 1, scope) for item in value.values.values]
+            values = f"[{', '.join(columns)}]"
+        return (
+            f"{source}.unpivot([{', '.join(ids)}], {values}, "
+            f"{value.variable_column_name!r}, {value.value_column_name!r})"
+        )
 
     def null_operation(self, source: str, kind: str, value: Message, depth: int) -> str:
         cols = list(value.cols)  # type: ignore[attr-defined]

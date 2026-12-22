@@ -96,6 +96,42 @@ def replay(df: DataFrame) -> tuple[DataFramePreview, DataFrame]:
             ".na.replace({1.0: 3.0, 2.0: None}, subset=['x'])",
         ),
         (lambda s: s.table("t").na.replace({"old": "new"}), "'old': 'new'"),
+        (lambda s: s.table("t").repartition(4), ".repartition(4)"),
+        (lambda s: s.table("t").coalesce(1), ".coalesce(1)"),
+        (lambda s: s.table("t").repartition(3, "x"), ".repartition(3, _f.col('x'))"),
+        (lambda s: s.table("t").repartition("x", "y"), ".repartition(_f.col('x'), _f.col('y'))"),
+        (
+            lambda s: s.table("t").repartitionByRange(2, "x"),
+            ".repartitionByRange(2, (_f.col('x')).asc_nulls_first())",
+        ),
+        (
+            lambda s: s.table("t").repartitionByRange(F.col("x").desc()),
+            ".repartitionByRange((_f.col('x')).desc_nulls_last())",
+        ),
+        (lambda s: s.table("t").repartitionById(4, "x"), ".repartitionById(4, _f.col('x'))"),
+        (
+            lambda s: s.table("t").sample(fraction=0.5, seed=7),
+            ".sample(withReplacement=False, fraction=0.5, seed=7)",
+        ),
+        (
+            lambda s: s.table("t").sample(True, 2.0, 3),
+            ".sample(withReplacement=True, fraction=2.0, seed=3)",
+        ),
+        (
+            lambda s: s.table("t").sortWithinPartitions("x"),
+            ".sortWithinPartitions((_f.col('x')).asc_nulls_first())",
+        ),
+        (lambda s: s.table("t").describe("x"), ".describe(*['x'])"),
+        (lambda s: s.table("t").describe(), ".describe(*[])"),
+        (lambda s: s.table("t").summary("count", "75%"), ".summary(*['count', '75%'])"),
+        (
+            lambda s: s.table("t").unpivot("id", ["a", "b"], "k", "v"),
+            ".unpivot([_f.col('id')], [_f.col('a'), _f.col('b')], 'k', 'v')",
+        ),
+        (
+            lambda s: s.table("t").melt(["id"], None, "k", "v"),
+            ".unpivot([_f.col('id')], None, 'k', 'v')",
+        ),
     ],
 )
 def test_relations_use_real_client_plans(
@@ -164,6 +200,29 @@ def test_union_by_name_missing_column_live_regression(spark: SparkSession) -> No
         assert right.range.start == 3
         assert right.range.end == 4
         assert list(union.right_input.with_columns.aliases[0].name) == ["extra"]
+
+
+@pytest.mark.parametrize(
+    ("make", "message"),
+    [
+        (lambda s: s.table("t").randomSplit([0.5, 0.5], 1)[0], "randomSplit"),
+        (lambda s: s.table("t").sample(False, 1.5, 2), "fraction"),
+        (lambda s: s.table("t").summary("median"), "summary statistic"),
+        (lambda s: s.table("t").summary("101%"), "summary statistic"),
+    ],
+)
+def test_relation_arguments_that_would_fail_remotely_are_rejected(
+    spark: SparkSession, make: Callable[[SparkSession], DataFrame], message: str,
+) -> None:
+    with pytest.raises(UnsupportedOperationError, match=message):
+        compile_plan(make(spark))
+
+
+def test_partitioning_and_sampling_keep_input_bindings(spark: SparkSession) -> None:
+    base = spark.table("t")
+    for frame in (base.repartition(2), base.coalesce(1), base.sample(fraction=0.5, seed=1)):
+        program, _ = replay(frame.select(base["x"]))
+        assert program.statements[-1].endswith(".select(_df0['x'])")
 
 
 @pytest.mark.parametrize(

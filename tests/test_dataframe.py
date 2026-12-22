@@ -155,7 +155,6 @@ def test_identifiers_and_strings_remain_data(value: str) -> None:
         "null",
         "decimal",
         "missing-expression",
-        "local-sort",
         "bad-sort-direction",
         "bad-null-order",
         "write-sql",
@@ -178,9 +177,9 @@ def test_unsupported_semantics_are_rejected(mutation: str) -> None:
     elif mutation == "pivot":
         relation.aggregate.input.CopyFrom(table())
         relation.aggregate.group_type = relations.Aggregate.GROUP_TYPE_PIVOT
-    elif mutation in {"local-sort", "bad-sort-direction", "bad-null-order"}:
+    elif mutation in {"bad-sort-direction", "bad-null-order"}:
         relation.sort.input.CopyFrom(table())
-        relation.sort.is_global = mutation != "local-sort"
+        relation.sort.is_global = True
         order = relation.sort.order.add()
         order.child.unresolved_attribute.unparsed_identifier = "x"
         order.direction = 0 if mutation == "bad-sort-direction" else 1
