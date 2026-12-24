@@ -1,14 +1,17 @@
 """Opt-in, read-only Fabric checks using generated data, not user tables."""
 
+import math
 import os
 import runpy
 from collections.abc import Iterator
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from dotenv import dotenv_values
+from pyspark.errors import PySparkException
 from pyspark.sql.connect import functions as F
 from pyspark.sql.connect.window import Window
 
@@ -119,6 +122,91 @@ def test_live_approx_count_distinct_with_rsd(live_spark: FabricSparkSession) -> 
     assert frame.agg(F.approx_count_distinct("id", 0.1).alias("n")).first().n == 101
     assert frame.agg(F.approx_count_distinct("id").alias("n")).first().n == 103
     assert frame.count() == 100
+
+
+def test_live_partitioning_sampling_and_summaries(live_spark: FabricSparkSession) -> None:
+    frame = live_spark.range(20).withColumn("group", F.col("id") % 3)
+    for shaped in (
+        frame.repartition(4), frame.repartition(3, "group"), frame.repartition("group"),
+        frame.coalesce(1), frame.repartitionByRange(2, "id"),
+        frame.repartitionById(3, F.col("group").cast("int")),
+    ):
+        assert sorted(row.id for row in shaped.collect()) == list(range(20))
+    ordered = frame.coalesce(1).sortWithinPartitions(F.col("id").desc())
+    assert [row.id for row in ordered.collect()][:3] == [19, 18, 17]
+    sampled = frame.sample(fraction=0.5, seed=7)
+    first = sorted(row.id for row in sampled.collect())
+    assert 0 < len(first) < 20 and first == sorted(row.id for row in sampled.collect())
+    described = {row.summary: row.id for row in frame.describe("id").collect()}
+    assert (described["count"], described["mean"], described["max"]) == ("20", "9.5", "19")
+    summary = {
+        row.summary: row.id
+        for row in frame.select("id").summary("count", "min", "75%").collect()
+    }
+    assert (summary["count"], summary["min"]) == ("20", "0") and "75%" in summary
+    wide = live_spark.createDataFrame([(1, 10, 20)], "id INT, a INT, b INT")
+    for long in (
+        wide.unpivot("id", ["a", "b"], "col", "val"), wide.melt("id", ["a", "b"], "col", "val"),
+    ):
+        assert sorted(tuple(row) for row in long.collect()) == [(1, "a", 10), (1, "b", 20)]
+
+
+def test_live_added_builtin_functions(live_spark: FabricSparkSession) -> None:
+    row = live_spark.range(1).select(
+        F.md5(F.lit("abc")), F.sha1(F.lit("abc")), F.crc32(F.lit("abc")),
+        F.soundex(F.lit("Robert")), F.left(F.lit("spark"), F.lit(2)),
+        F.right(F.lit("spark"), F.lit(2)), F.repeat(F.lit("ab"), 3),
+        F.try_divide(F.lit(1), F.lit(0)),
+        F.date_diff(F.lit(date(2026, 12, 23)), F.lit(date(2026, 12, 1))),
+        F.array_append(F.array(F.lit(1), F.lit(2)), F.lit(3)),
+    ).first()
+    assert tuple(row) == (
+        "900150983cd24fb0d6963f7d28e17f72", "a9993e364706816aba3e25717850c26c9cd0d89d",
+        891568578, "R163", "sp", "rk", "ababab", None, 22, [1, 2, 3],
+    )
+    totals = live_spark.range(10).agg(
+        F.count_if(F.col("id") % 2 == 0).alias("even"), F.median("id").alias("median"),
+    ).first()
+    assert (totals.even, totals.median) == (5, 4.5)
+
+
+def test_live_non_finite_and_interval_literals(live_spark: FabricSparkSession) -> None:
+    row = live_spark.range(1).select(
+        F.lit(float("nan")).alias("nan"), F.lit(float("inf")).alias("inf"),
+        F.lit(-float("inf")).alias("ninf"),
+        F.lit(timedelta(days=1, seconds=3, microseconds=5)).alias("delta"),
+        F.lit(timedelta(microseconds=-1)).alias("negative"),
+        F.lit(timedelta(microseconds=-(2**63))).alias("minimum"),
+    ).first()
+    assert math.isnan(row.nan) and row.inf == math.inf and row.ninf == -math.inf
+    assert row.delta == timedelta(days=1, seconds=3, microseconds=5)
+    assert row.negative == timedelta(microseconds=-1)
+    assert row.minimum == timedelta(microseconds=-(2**63))
+
+
+def test_live_too_deep_plan_is_explained_and_the_session_stays_usable(
+    live_spark: FabricSparkSession,
+) -> None:
+    frame = live_spark.range(1)
+    for index in range(60):
+        frame = frame.withColumn(f"c{index}", F.lit(index))
+    with pytest.raises(PySparkException, match="nests more deeply"):
+        frame.collect()
+    assert live_spark.range(3).count() == 3
+
+
+def test_live_analysis_failures_raise_typed_exceptions(live_spark: FabricSparkSession) -> None:
+    from pyspark.errors import AnalysisException
+
+    with pytest.raises(AnalysisException) as missing_table:
+        live_spark.table(f"fabric_connect_missing_{uuid4().hex[:12]}").collect()
+    assert missing_table.value.getCondition() == "TABLE_OR_VIEW_NOT_FOUND"
+    assert missing_table.value.getSqlState() == "42P01"
+    with pytest.raises(AnalysisException) as missing_column:
+        live_spark.range(1).select(F.col(f"missing_{uuid4().hex[:8]}")).collect()
+    assert missing_column.value.getCondition().startswith("UNRESOLVED_COLUMN")
+    assert missing_column.value.getSqlState() == "42703"
+    assert live_spark.range(2).count() == 2
 
 
 def test_live_relational_analytics(live_spark: FabricSparkSession) -> None:

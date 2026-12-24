@@ -2707,14 +2707,16 @@ class LivyClient:
                         f"Fabric rejected the {subject} operation [{found[1]}]. "
                         + (f"{hint} " if hint else "")
                         + "See the Fabric Spark driver logs for full diagnostics; close "
-                        "this client before retrying."
+                        "this client before retrying.",
+                        spark_exception=str(name).rsplit(".", 1)[-1], condition=found[1],
                     )
                 if isinstance(name, str) and name in _REMOTE_ERROR_SUMMARIES:
                     raise FabricRemoteError(
                         f"The remote Spark preview failed ({name}). "
                         f"{_REMOTE_ERROR_SUMMARIES[name]} "
                         "See the Fabric Spark driver logs for full diagnostics; "
-                        "close this client before retrying."
+                        "close this client before retrying.",
+                        spark_exception=name,
                     )
                 raise FabricLivyError(
                     "The remote Spark preview failed. See the Fabric Spark driver logs "

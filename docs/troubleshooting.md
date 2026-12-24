@@ -83,6 +83,16 @@ last cleanup message explains why the workload failed.
   Known exception classes are identified without copying remote SQL, object
   names, values, credentials or tracebacks. Full diagnostics remain in the
   Fabric Spark driver logs; unrecognized failures use a redacted message.
+  Failed reads and analysis requests raise the matching PySpark exception
+  (`AnalysisException`, `ParseException`, `ArithmeticException`,
+  `NumberFormatException`, `IllegalArgumentException`, `SparkRuntimeException`,
+  `QueryExecutionException` or `PythonException`), so `except AnalysisException:`
+  works. `getCondition()` and `getSqlState()` return the condition and SQLSTATE for
+  the six recognized analysis conditions and are `None` otherwise. Message
+  parameters are always empty. Write failures and unrecognized failures stay
+  `SparkConnectGrpcException`, because a failed write may still have changed data.
+  Materialized lake view and Fabric streaming table statements run as writes, so
+  their `[MLV_...]` conditions stay in the message only (see below).
   After a confirmed terminal, recognized read-analysis failure, a new operation
   can use the same owned session/REPL following a health/identity check. The
   failed statement is never replayed. This recovery is disabled for writes,
@@ -113,6 +123,12 @@ last cleanup message explains why the workload failed.
   delete its `Tables/<schema>/<name>` folder in OneLake. Create and refresh these
   tables from a Fabric notebook instead. See
   [Fabric streaming tables](api-guide.md#fabric-streaming-tables-opt-in).
+- **"The plan nests more deeply than the local bridge can decode":** the local
+  protobuf decoder accepts about 100 nesting levels, which is roughly 48 chained
+  DataFrame transformations such as repeated `withColumn` calls. Nothing was sent
+  to Fabric and the client stays usable. Add columns with one `withColumns({...})`
+  or `select(...)`, or materialize an intermediate result with `localCheckpoint()`
+  or a table and continue from it.
 - **Typed result exceeds `max_result_rows` or `max_result_bytes`:** a complete,
   recognized remote size-limit rejection from a read returns no partial result
   and leaves the same client usable. Request fewer rows/columns or a smaller

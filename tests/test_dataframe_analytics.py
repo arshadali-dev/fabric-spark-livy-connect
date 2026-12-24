@@ -96,6 +96,42 @@ def replay(df: DataFrame) -> tuple[DataFramePreview, DataFrame]:
             ".na.replace({1.0: 3.0, 2.0: None}, subset=['x'])",
         ),
         (lambda s: s.table("t").na.replace({"old": "new"}), "'old': 'new'"),
+        (lambda s: s.table("t").repartition(4), ".repartition(4)"),
+        (lambda s: s.table("t").coalesce(1), ".coalesce(1)"),
+        (lambda s: s.table("t").repartition(3, "x"), ".repartition(3, _f.col('x'))"),
+        (lambda s: s.table("t").repartition("x", "y"), ".repartition(_f.col('x'), _f.col('y'))"),
+        (
+            lambda s: s.table("t").repartitionByRange(2, "x"),
+            ".repartitionByRange(2, (_f.col('x')).asc_nulls_first())",
+        ),
+        (
+            lambda s: s.table("t").repartitionByRange(F.col("x").desc()),
+            ".repartitionByRange((_f.col('x')).desc_nulls_last())",
+        ),
+        (lambda s: s.table("t").repartitionById(4, "x"), ".repartitionById(4, _f.col('x'))"),
+        (
+            lambda s: s.table("t").sample(fraction=0.5, seed=7),
+            ".sample(withReplacement=False, fraction=0.5, seed=7)",
+        ),
+        (
+            lambda s: s.table("t").sample(True, 2.0, 3),
+            ".sample(withReplacement=True, fraction=2.0, seed=3)",
+        ),
+        (
+            lambda s: s.table("t").sortWithinPartitions("x"),
+            ".sortWithinPartitions((_f.col('x')).asc_nulls_first())",
+        ),
+        (lambda s: s.table("t").describe("x"), ".describe(*['x'])"),
+        (lambda s: s.table("t").describe(), ".describe(*[])"),
+        (lambda s: s.table("t").summary("count", "75%"), ".summary(*['count', '75%'])"),
+        (
+            lambda s: s.table("t").unpivot("id", ["a", "b"], "k", "v"),
+            ".unpivot([_f.col('id')], [_f.col('a'), _f.col('b')], 'k', 'v')",
+        ),
+        (
+            lambda s: s.table("t").melt(["id"], None, "k", "v"),
+            ".unpivot([_f.col('id')], None, 'k', 'v')",
+        ),
     ],
 )
 def test_relations_use_real_client_plans(
@@ -164,6 +200,29 @@ def test_union_by_name_missing_column_live_regression(spark: SparkSession) -> No
         assert right.range.start == 3
         assert right.range.end == 4
         assert list(union.right_input.with_columns.aliases[0].name) == ["extra"]
+
+
+@pytest.mark.parametrize(
+    ("make", "message"),
+    [
+        (lambda s: s.table("t").randomSplit([0.5, 0.5], 1)[0], "randomSplit"),
+        (lambda s: s.table("t").sample(False, 1.5, 2), "fraction"),
+        (lambda s: s.table("t").summary("median"), "summary statistic"),
+        (lambda s: s.table("t").summary("101%"), "summary statistic"),
+    ],
+)
+def test_relation_arguments_that_would_fail_remotely_are_rejected(
+    spark: SparkSession, make: Callable[[SparkSession], DataFrame], message: str,
+) -> None:
+    with pytest.raises(UnsupportedOperationError, match=message):
+        compile_plan(make(spark))
+
+
+def test_partitioning_and_sampling_keep_input_bindings(spark: SparkSession) -> None:
+    base = spark.table("t")
+    for frame in (base.repartition(2), base.coalesce(1), base.sample(fraction=0.5, seed=1)):
+        program, _ = replay(frame.select(base["x"]))
+        assert program.statements[-1].endswith(".select(_df0['x'])")
 
 
 @pytest.mark.parametrize(
@@ -387,10 +446,64 @@ def test_pivot_explicit_values(spark: SparkSession) -> None:
         F.col("a")["field"],
         F.col("a")[0],
         F.isnan("x"),
+        F.md5("x"),
+        F.crc32("x"),
+        F.left("x", F.lit(2)),
+        F.replace("x", F.lit("a"), F.lit("b")),
+        F.levenshtein("x", "y", 2),
+        F.try_divide("x", "y"),
+        F.make_date("y", "m", "d"),
+        F.date_part(F.lit("YEAR"), "x"),
+        F.conv("x", 16, 10),
+        F.slice("a", 1, 2),
+        F.map_keys("m"),
+        F.named_struct(F.lit("p"), "x", F.lit("q"), "y"),
+        F.get_json_object("x", "$.a"),
+        F.from_json("x", "a INT", {"mode": "PERMISSIVE"}),
+        F.to_json("m"),
+        F.window("ts", "10 minutes", "5 minutes"),
+        F.mask("x"),
+        F.overlay("x", F.lit("z"), F.lit(1)),
     ],
 )
 def test_builtin_function_plans(spark: SparkSession, column: Any) -> None:
     replay(spark.table("t").select(column))
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        F.count_if(F.col("x") > 1),
+        F.max_by("x", "y"),
+        F.median("x"),
+        F.mode("x", True),
+        F.percentile("x", F.lit(0.5)),
+        F.listagg("x", F.lit(",")),
+        F.regr_slope("x", "y"),
+    ],
+)
+def test_added_aggregate_function_plans(spark: SparkSession, column: Any) -> None:
+    replay(spark.table("t").groupBy("g").agg(column.alias("v")))
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        F.reflect(F.lit("java.lang.System"), F.lit("getenv")),
+        F.java_method(F.lit("java.lang.System"), F.lit("getenv")),
+        F.input_file_name(),
+        F.current_user(),
+        F.raise_error(F.lit("x")),
+        F.parse_json("x"),
+        F.product("x"),
+        F.uuid(),
+        F.make_ym_interval(F.lit(1)),
+        F.named_struct(F.lit("p"), "x", F.lit("q")),
+    ],
+)
+def test_functions_outside_the_allowlist_stay_rejected(spark: SparkSession, column: Any) -> None:
+    with pytest.raises(UnsupportedOperationError, match="Unsupported DataFrame function"):
+        compile_plan(spark.table("t").select(column))
 
 
 @pytest.mark.parametrize(
@@ -407,6 +520,47 @@ def test_builtin_function_plans(spark: SparkSession, column: Any) -> None:
 )
 def test_literal_client_types(spark: SparkSession, literal: Any) -> None:
     replay(spark.table("t").select(F.lit(literal)))
+
+
+@pytest.mark.parametrize(
+    ("literal", "fragment"),
+    [
+        (float("nan"), "_f.lit(float('nan')).cast('double')"),
+        (float("inf"), "_f.lit(float('inf')).cast('double')"),
+        (-float("inf"), "_f.lit(float('-inf')).cast('double')"),
+        (
+            datetime.timedelta(days=1, seconds=2, microseconds=3),
+            "_f.make_dt_interval(_f.lit(1), _f.lit(0), _f.lit(0), "
+            "_f.lit('2.000003').cast('decimal(18,6)'))",
+        ),
+        (
+            -datetime.timedelta(microseconds=1),
+            "_f.make_dt_interval(_f.lit(0), _f.lit(0), _f.lit(0), "
+            "_f.lit('-0.000001').cast('decimal(18,6)'))",
+        ),
+        (
+            -datetime.timedelta(days=2, microseconds=1),
+            "_f.make_dt_interval(_f.lit(-2), _f.lit(0), _f.lit(0), "
+            "_f.lit('-0.000001').cast('decimal(18,6)'))",
+        ),
+        # The int64 extremes: days * micros-per-day must stay within Spark's range.
+        (
+            datetime.timedelta(microseconds=2**63 - 1),
+            "_f.make_dt_interval(_f.lit(106751991), _f.lit(0), _f.lit(0), "
+            "_f.lit('14454.775807').cast('decimal(18,6)'))",
+        ),
+        (
+            datetime.timedelta(microseconds=-(2**63)),
+            "_f.make_dt_interval(_f.lit(-106751991), _f.lit(0), _f.lit(0), "
+            "_f.lit('-14454.775808').cast('decimal(18,6)'))",
+        ),
+    ],
+)
+def test_non_finite_and_interval_literals(
+    spark: SparkSession, literal: Any, fragment: str,
+) -> None:
+    program, _ = replay(spark.table("t").select(F.lit(literal)))
+    assert fragment in program.statements[-1]
 
 
 @pytest.mark.parametrize(
@@ -520,6 +674,12 @@ def test_approx_count_distinct_rejects_nonliteral_rsd_before_submission(
         compile_plan(spark.table("t").select(
             F.call_function("approx_count_distinct", F.col("id"), F.col("rsd")),
         ))
+
+
+@pytest.mark.parametrize("rsd", [float("nan"), float("inf"), -float("inf")])
+def test_approx_count_distinct_rejects_non_finite_rsd(spark: SparkSession, rsd: float) -> None:
+    with pytest.raises(UnsupportedOperationError, match="finite double literal"):
+        compile_plan(spark.table("t").agg(F.approx_count_distinct("id", rsd)))
 
 
 @pytest.mark.parametrize(

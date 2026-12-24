@@ -24,18 +24,30 @@ class FabricLivyError(FabricSparkError):
 
 
 class FabricRemoteError(FabricLivyError):
-    """A remote failure described using only adapter-controlled diagnostics."""
+    """A remote failure described using only adapter-controlled diagnostics.
+
+    ``spark_exception`` and ``condition`` hold only allowlisted identifiers, never remote
+    text, so the bridge can raise the matching typed Spark exception in the client.
+    """
+
+    def __init__(
+        self, message: str, *, spark_exception: str | None = None,
+        condition: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.spark_exception = spark_exception
+        self.condition = condition
 
 
 class FabricRemoteAnalysisError(FabricRemoteError):
     """A recognized Spark analysis failure, with no remote message parameters."""
 
     def __init__(self, condition: str, summary: str, *, terminal: bool) -> None:
-        self.condition = condition
         self.terminal = terminal
         super().__init__(
             f"Remote Spark analysis failed (AnalysisException) [{condition}]. {summary} "
-            "See the Fabric Spark driver logs for full diagnostics."
+            "See the Fabric Spark driver logs for full diagnostics.",
+            spark_exception="AnalysisException", condition=condition,
         )
 
 

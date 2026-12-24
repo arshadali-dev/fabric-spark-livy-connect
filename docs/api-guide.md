@@ -291,7 +291,9 @@ API or a remote Spark Connect server.
 
 | Area | Supported subset |
 | --- | --- |
-| Inputs/basic transforms | Named tables, validated SELECT input, `range`, `select`/`selectExpr`, column add/rename/drop, casts, filters, limits, global sorting |
+| Inputs/basic transforms | Named tables, validated SQL query input, `range`, `select`/`selectExpr`, column add/rename/drop, casts, filters, limits, global and partition-local sorting |
+| Partitioning/sampling | `repartition` (count and/or columns), `coalesce`, `repartitionByRange`, `repartitionById`, `sample` with or without replacement |
+| Reshaping/statistics | `unpivot`/`melt`, `describe`, `summary` (count, mean, stddev, min, max, count_distinct, approx_count_distinct and percentiles such as `75%`) |
 | Joins | Inner, left/right/full outer, semi, anti, cross; key names/lists or supported Column conditions; explicit broadcast hints |
 | Sets/nulls | Union/union-by-name including missing columns; intersection/difference with all/distinct semantics; deduplication; null fill/drop/replace |
 | Aggregation | Global/grouped aggregation, `rollup`, `cube`, pivot with explicit values |
@@ -301,7 +303,7 @@ API or a remote Spark Connect server.
 | Results | `show`, `collect`, `count`, `head`, `first`, `take`, `toArrow`, `toPandas`, `toLocalIterator`, within the limits below |
 
 Not all options are supported: lateral/as-of joins, implicit pivot discovery,
-grouping sets, `tail`, partition-local sorting, overlapping renames, and
+grouping sets, `tail`, `randomSplit`, `sampleBy`, overlapping renames, and
 non-default cast modes remain rejected. Functions use a name/arity allowlist.
 Use distinct aliases in joins; after shape-changing operations, bind columns to
 the new output, not an earlier frame. Unsupported/stale bindings fail explicitly;
@@ -373,8 +375,28 @@ Supported expressions include `rand` (optional seed), `sequence`
 (optional step), `create_map`/SQL `map` (key/value pairs), `element_at`, and `sha2`.
 Their supported SQL-expression forms include date sequences with literal
 interval steps. Function arity, expression-depth and plan-size limits apply.
+Plans nested deeper than the local decoder allows (about 48 chained
+transformations) fail before submission with an UNIMPLEMENTED message; see
+[troubleshooting](troubleshooting.md#session-cleanup-and-troubleshooting).
 This built-in expression profile does not enable Python by
 itself; serialized UDFs require the separate explicit session opt-in below.
+
+The allowlist also covers side-effect-free built-ins: hashing (`md5`, `sha`, `sha1`,
+`crc32`); strings (`left`, `right`, `repeat`, `replace`, `levenshtein`, `btrim`,
+`overlay`, `position`, `mask`, `printf`, `regexp_count`/`_extract_all`/`_substr`/`_instr`,
+`to_char`/`to_number`, URL and UTF-8 helpers); `try_add`/`try_subtract`/`try_multiply`/
+`try_divide`/`try_mod`; math (`conv`, shifts, `factorial`, `width_bucket`, bit helpers);
+dates (`make_date`, `make_dt_interval`, `date_part`/`extract`, `date_diff`, `dateadd`,
+`convert_timezone`, `window`, `session_window`, `to_timestamp_ntz`/`_ltz`, `try_to_*`);
+arrays/maps/structs (`slice`, `flatten`, `array_append`/`_prepend`/`_insert`/`_compact`,
+`arrays_zip`, `map_keys`/`_values`/`_entries`/`_concat`, `named_struct`, `inline`);
+JSON/CSV (`get_json_object`, `json_tuple`, `from_json`, `to_json`, `schema_of_json`,
+`from_csv`, `to_csv`); and aggregates (`count_if`, `max_by`, `min_by`, `median`, `mode`,
+`percentile`, `approx_percentile`, `listagg`/`string_agg`, `regr_*`, `bit_and`/`_or`/`_xor`).
+Reflection (`reflect`, `java_method`), file and identity functions (`input_file_name`,
+`current_user`), error raisers, XML/XPath and functions whose results the bridge cannot
+return (VARIANT, TIME, year-month intervals, sketches) remain rejected. `uuid` and
+`product` are rejected because Spark SQL does not accept the client's call form.
 
 Direct `explode`/`explode_outer` support two output aliases for map results;
 `posexplode`/`posexplode_outer` support two or three for array/map results.
@@ -709,8 +731,9 @@ Client-local paths are never uploaded.
 Streaming DataFrames reuse the batch transformation subset (projections,
 filters, supported joins and aggregations) plus
 `withWatermark(column, "<1-999999> seconds|minutes|hours|days")`. The event-time
-`window()`/`session_window()` grouping functions are not in the function
-allowlist. A streaming DataFrame can only start a query or answer
+`window()`/`session_window()` grouping functions are in the function allowlist;
+windowed streaming aggregations have offline coverage only, not live validation.
+A streaming DataFrame can only start a query or answer
 `schema`/`columns`/`printSchema`/`isStreaming`/`explain`; batch actions, writes,
 views, cache and checkpoints reject it before any remote call. Streaming plans
 cannot include `spark.sql(...)` relations; build static join or union inputs

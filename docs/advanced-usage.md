@@ -53,6 +53,12 @@ separately from logical NOT. An explicit `approx_count_distinct` relative standa
 deviation must be a finite double literal and is passed without an added cast.
 These changes do not relax function allowlists or retry failed remote operations.
 
+Float and double literals may be `NaN`, `Infinity` or `-Infinity`
+(`F.lit(float("nan"))`), as in Spark Connect. Python `timedelta` literals compile to
+`interval day to second` values with microsecond precision. Pivot values,
+replacement maps, window frame offsets and function options that must be finite
+still reject non-finite numbers.
+
 ## Owned cache and checkpoint state
 
 `cache()`, `persist(StorageLevel...)`, `unpersist(blocking=...)` and `storageLevel`
